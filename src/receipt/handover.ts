@@ -6,7 +6,7 @@ import { Shift } from '../desk/intake.js';
 const declarationLimit = 2048;
 export const handoverLimit = 9 * 1024 * 1024;
 
-function write(order: Order): Buffer {
+export function writeDeclaration(order: Order): Buffer {
   checkOrder(order);
   const result = new Output(declarationLimit).word(order.session).word(order.lot).word(order.request)
     .count(order.finish).count(order.tolerance).count(order.maximumAge);
@@ -21,7 +21,7 @@ function write(order: Order): Buffer {
   return result.end();
 }
 
-function read(raw: Buffer): Order {
+export function readDeclaration(raw: Buffer): Order {
   const input = new Input(raw);
   const session = input.word('班次号');
   const lot = input.word('进场筹码组');
@@ -41,7 +41,7 @@ function read(raw: Buffer): Order {
   return order;
 }
 
-function proof(b: Booking): Buffer {
+export function bookingProof(b: Booking): Buffer {
   if (b.disposition !== 'deliver' || !b.intake) invalid('ineligible', '领用尚未通过称重核对');
   const output = new Output(256 * 1024);
   output.count(b.intake.net).append(Buffer.from(b.intake.origin.tape, 'hex'))
@@ -55,6 +55,24 @@ function proof(b: Booking): Buffer {
   }
   return hash(output.end());
 }
+
+export interface PackedTape {
+  readonly checksum: Buffer;
+  readonly payload: Buffer;
+}
+
+/** 按 HAND v1 的固定布局组装交接文件正文及完整字节，归档时据此原样重组。 */
+export function composeHandover(order: Order, evidence: Buffer, tapes: readonly PackedTape[]): Buffer {
+  const declaration = writeDeclaration(order);
+  const body = new Output(handoverLimit - 37);
+  body.count(declaration.length).append(declaration).append(evidence).count(tapes.length);
+  for (const tape of tapes) {
+    body.append(tape.checksum).count(tape.payload.length).append(tape.payload);
+  }
+  const bytes = body.end();
+  return new Output(handoverLimit).append(Buffer.from('HAND')).byte(1).append(hash(bytes)).append(bytes).end();
+}
+
 export interface Handover {
   readonly fingerprint: string;
   readonly orderHash: string;
@@ -63,18 +81,22 @@ export interface Handover {
 }
 export function issue(shift: Shift, order: Order): Buffer {
   const booking = settle(shift, order);
-  const evidence = proof(booking);
-  const declaration = write(order);
+  const evidence = bookingProof(booking);
   const sources = shift.originals();
-  const body = new Output(handoverLimit - 37);
-  body.count(declaration.length).append(declaration).append(evidence).count(sources.length);
-  for (const original of sources) {
-    body.append(Buffer.from(original.hash, 'hex')).count(original.bytes.length).append(original.bytes);
-  }
-  const bytes = body.end();
-  return new Output(handoverLimit).append(Buffer.from('HAND')).byte(1).append(hash(bytes)).append(bytes).end();
+  return composeHandover(order, evidence, sources.map(original => ({
+    checksum: Buffer.from(original.hash, 'hex'), payload: original.bytes,
+  })));
 }
-export function open(raw: Buffer): Handover {
+
+export interface UnpackedHandover {
+  readonly order: Order;
+  readonly declaration: Buffer;
+  readonly evidence: Buffer;
+  readonly tapes: readonly PackedTape[];
+}
+
+/** 只拆解一份 HAND 字节，不做重算；归档打包和原样重组都复用这里的解析。 */
+export function unpackHandover(raw: Buffer): UnpackedHandover {
   if (raw.length > handoverLimit) invalid('size', '领用件超过读取上限');
   const reader = new Input(raw);
   reader.magic('HAND');
@@ -85,21 +107,30 @@ export function open(raw: Buffer): Handover {
   if (!hash(body).equals(expected)) invalid('digest', '领用件摘要不一致', start);
   const input = new Input(body, start);
   const declaration = input.block(input.count(declarationLimit, '领用单字节数'));
-  const order = read(declaration);
-  const archived = input.block(32);
+  const order = readDeclaration(declaration);
+  const evidence = input.block(32);
   const count = uint(input.count(24, '原件数'), 24, '原件数', 1);
+  const tapes: PackedTape[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const checksum = input.block(32);
+    const payload = input.block(input.count(maxTapeBytes, '来源称重带长度'));
+    if (!hash(payload).equals(checksum)) invalid('digest', '领用件包含已改变的原件');
+    tapes.push({ checksum: Buffer.from(checksum), payload: Buffer.from(payload) });
+  }
+  input.done();
+  return { order, declaration: Buffer.from(declaration), evidence: Buffer.from(evidence), tapes };
+}
+
+export function open(raw: Buffer): Handover {
+  const { order, evidence, tapes } = unpackHandover(raw);
   const shift = new Shift(order.session);
   const sources: string[] = [];
-  for (let i = 0; i < count; i += 1) {
-    const check = input.block(32);
-    const payload = input.block(input.count(maxTapeBytes, '来源称重带长度'));
-    if (!hash(payload).equals(check)) invalid('digest', '领用件包含已改变的原件');
-    const saved = shift.receive(payload);
+  for (const tape of tapes) {
+    const saved = shift.receive(tape.payload);
     if (saved.repeated) invalid('duplicate', '领用件不该保存重复原件');
     sources.push(saved.hash);
   }
-  input.done();
   const booking = settle(shift, order);
-  if (!proof(booking).equals(archived)) invalid('conflict', '领用件记录的净重和实际重算不一致');
-  return { fingerprint: digest(raw), orderHash: digest(declaration), sources, booking };
+  if (!bookingProof(booking).equals(evidence)) invalid('conflict', '领用件记录的净重和实际重算不一致');
+  return { fingerprint: digest(raw), orderHash: digest(writeDeclaration(order)), sources, booking };
 }

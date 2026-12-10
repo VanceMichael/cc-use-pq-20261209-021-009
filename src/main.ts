@@ -13,6 +13,7 @@ import { compareAt, windowEvidence } from './desk/audit.js';
 import { settle } from './desk/booking.js';
 import { decodeJson, inputLimit, parseOrder, parseTape, parseWindow, parseWave, parseTrial, parseCensus } from './receipt/input.js';
 import { handoverLimit, issue, open } from './receipt/handover.js';
+import { baleLimit, extractBale, openBale, packBale, replayBale } from './receipt/bale.js';
 
 const usage = `离线筹码称重带工作台
   encode <称重 JSON> <来件文件>
@@ -26,7 +27,11 @@ const usage = `离线筹码称重带工作台
   settle <请求 JSON> <来件> [更多来件...]
   compare <请求 JSON> <新时点> <来件> [更多来件...]
   issue <请求 JSON> <领用文件> <来件> [更多来件...]
-  replay <领用文件>`;
+  replay <领用文件>
+  pack <档案文件> <领用文件> [更多领用文件...]
+  archive <档案文件>
+  unpack <档案文件> <申领编号> <领用文件>
+  replay-bale <档案文件> <申领编号>`;
 
 async function load(path: string, limit: number): Promise<Buffer> {
   if (!path) invalid('syntax', '需要提供输入路径');
@@ -156,6 +161,29 @@ async function run([name, ...args]: string[]): Promise<unknown> {
     case 'replay':
       exact(args, 1);
       return open(await load(args[0], handoverLimit));
+    case 'pack': {
+      if (args.length < 2) invalid('syntax', '需要档案输出路径和至少一份领用文件');
+      const [destination, ...handoverFiles] = args;
+      uint(handoverFiles.length, 24, '归档领用数', 1);
+      const handovers = [];
+      for (const file of handoverFiles) handovers.push(await load(file, handoverLimit));
+      const bytes = packBale(handovers);
+      const view = openBale(bytes);
+      await save(destination, bytes);
+      return { hash: view.hash, originals: view.blobs.length, handovers: view.entries.length, bytes: bytes.length };
+    }
+    case 'archive':
+      exact(args, 1);
+      return openBale(await load(args[0], baleLimit));
+    case 'unpack': {
+      exact(args, 3);
+      const bytes = extractBale(await load(args[0], baleLimit), ident(args[1], '申领编号'));
+      await save(args[2], bytes);
+      return open(bytes);
+    }
+    case 'replay-bale':
+      exact(args, 2);
+      return replayBale(await load(args[0], baleLimit), ident(args[1], '申领编号'));
     default:
       invalid('syntax', '未找到命令，使用 --help 查看');
   }
